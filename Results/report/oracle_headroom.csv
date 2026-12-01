@@ -1,0 +1,2 @@
+K,uniform,oracle,control,oracle_minus_uniform,oracle_minus_uniform_lo,oracle_minus_uniform_hi,control_minus_uniform,control_minus_uniform_lo,control_minus_uniform_hi,oracle_minus_control,oracle_minus_control_lo,oracle_minus_control_hi
+4,0.6880733944954128,0.8211009174311926,0.8394495412844036,0.13302752293577982,0.10091743119266056,0.1651376146788991,0.15137614678899083,0.11697247706422019,0.18807339449541285,-0.01834862385321101,-0.04357798165137615,0.0045871559633027525

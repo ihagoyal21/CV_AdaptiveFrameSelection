@@ -1,0 +1,454 @@
+\documentclass{article}
+
+% numeric citations, as in the NeurIPS template
+\PassOptionsToPackage{numbers, compress}{natbib}
+
+% [final] prints the author block (this is a course report, not a blind submission)
+\usepackage[final]{neurips_2025}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+
+% replace the conference footnote on page 1 (this is a course report, not a conference paper)
+\makeatletter
+\def\@noticestring{Course project report, Computer Vision, Indian Institute of Technology Jodhpur.}
+\makeatother
+
+\newcommand{\ours}{\textsc{Ours}}
+\DeclareMathOperator*{\argmax}{arg\,max}
+
+\title{Question-Conditioned Submodular Frame Selection\\for Efficient Video Question Answering}
+
+\author{%
+  Stuti Yadav \\
+  Roll No.: B23CH1044 \\
+  Indian Institute of Technology Jodhpur \\
+  \texttt{b23ch1044@iitj.ac.in} \\
+  \And
+  Anuj Trivedi \\
+  Roll No.: B23CH1006 \\
+  Indian Institute of Technology Jodhpur \\
+  \texttt{b23ch1006@iitj.ac.in} \\
+  \And
+  Iha Goyal \\
+  Roll No.: B23BB1020 \\
+  Indian Institute of Technology Jodhpur \\
+  \texttt{b23bb1020@iitj.ac.in} \\
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Video large language models pay for every frame they read, so which frames are shown to the model decides both its accuracy and its cost.
+We study training-free, question-conditioned frame selection for a frozen vision-language reader (Qwen2.5-VL-3B).
+Our selector greedily maximises a monotone submodular objective that combines question--frame relevance, relevance-weighted visual coverage and temporal coverage; this gives a $(1-1/e)$ guarantee on the objective, runs in about one millisecond per question, and is \emph{nested}, which yields a free per-question adaptive frame budget.
+On 436 held-out NExT-QA questions the selector reaches 70.4\% accuracy with $K{=}4$ frames, against 68.8\% for uniform sampling, but this +1.6 point gain is \emph{not} statistically significant (paired bootstrap 95\% CI $[-1.6,+4.6]$).
+The gains are clearest over random, MMR and diversity-free variants of our own method, and ablations show that the visual-coverage term carries most of the benefit.
+A synthetic needle-in-a-video probe confirms that the mechanism works when a single frame holds the answer (needle recovered in 100\% of trials at $K\ge4$ versus 10\% for uniform sampling).
+An oracle that picks the best of 8 candidate subsets reaches 82.1\%, but a control that picks the best of 8 \emph{random} subsets reaches 83.9\%, so most apparent headroom is selection on reader noise.
+We report these mixed outcomes openly and discuss why short videos and strong language priors limit what frame selection can show on this benchmark.
+\end{abstract}
+
+\section{Introduction}
+
+Video question answering (VideoQA) with a multimodal large language model (MLLM) is bounded by compute. Each frame costs tens to hundreds of visual tokens, and the prefill cost grows with the number of frames the model reads. Practical systems therefore subsample, and the default is \emph{uniform} sampling: take $K$ evenly spaced frames and hope that the evidence for the question is among them. For long videos, or when the answer sits in a brief event, this fails because uniform sampling ignores the question entirely.
+
+A natural alternative is to use the question to choose frames. Two obvious strategies are both flawed. Ranking frames by similarity to the question and taking the top $K$ returns near-duplicate frames from a single moment and ignores the rest of the video. Pure diversity or coverage heuristics ignore what is being asked. What is needed is a principled way to trade relevance against coverage under a fixed frame budget.
+
+\paragraph{Our approach.}
+We cast frame selection as maximisation of a monotone submodular set function that adds (i) a modular question--frame relevance term, (ii) a facility-location visual-coverage term whose weights are tilted towards question-relevant regions, and (iii) a temporal-coverage term. Greedy maximisation is cheap, has the classical $(1-1/e)$ approximation guarantee \cite{nemhauser1978analysis}, and, because we normalise the relevance term by a constant rather than by $K$, the greedy solution is nested across budgets. The marginal-gain curve then tells us when additional frames stop paying off, which gives a label-free adaptive budget per question.
+
+\paragraph{Contributions.}
+\begin{itemize}
+  \item A training-free, millisecond-scale submodular frame selector with a nested greedy solution, and two per-question adaptive-budget rules calibrated without labels to match a target mean $K$.
+  \item A careful evaluation protocol with a frozen reader: dev/test split \emph{by video}, tuning on dev only, paired bootstrap confidence intervals, an oracle upper bound, and a random-subset control for the oracle.
+  \item A synthetic needle-in-a-video probe that isolates the selection mechanism.
+  \item An honest account of what the data support: the end-to-end accuracy gain over uniform sampling is positive but within noise on NExT-QA, whereas the component and mechanism analyses are informative.
+\end{itemize}
+
+\section{Literature Review}
+
+\paragraph{Video MLLMs and frame budgets.}
+Open MLLMs such as Qwen2.5-VL \cite{bai2025qwen25vl} accept interleaved images and text, and are routinely applied to video by feeding a handful of sampled frames with timestamps. Uniform sampling is the standard front end because it is simple and question-agnostic. We use Qwen2.5-VL-3B as a fixed reader and vary only the frames it sees.
+
+\paragraph{Query-aware frame selection.}
+Several works select frames conditioned on the question. SeViLA \cite{yu2023sevila} trains a localiser to pick keyframes before answering. Frame-Voyager \cite{yu2024framevoyager} learns to query informative frame combinations using supervision from the video LLM. Adaptive Keyframe Sampling (AKS) \cite{tang2025aks} balances relevance and coverage with a plug-and-play procedure, and Q-Frame \cite{zhang2025qframe} combines query-aware selection with multi-resolution adaptation. Our method is closest in spirit to AKS in trading relevance against coverage, but it casts the trade-off as a single submodular objective with a provable greedy guarantee, and it derives the adaptive budget from the same greedy gain curve.
+
+\paragraph{Relevance retrieval and diversity.}
+Scoring frames with a vision-language encoder such as CLIP \cite{radford2021clip} and taking the top $K$ is the simplest query-aware baseline. Maximal Marginal Relevance (MMR) \cite{carbonell1998mmr} adds a redundancy penalty and is the classic way to diversify ranked lists; determinantal point processes \cite{kulesza2012dpp} are a probabilistic alternative. We compare against top-$K$ and MMR.
+
+\paragraph{Submodular summarisation.}
+Submodular functions model diminishing returns, and greedy maximisation under a cardinality constraint achieves a $(1-1/e)$ factor \cite{nemhauser1978analysis}. They have been used for document summarisation \cite{lin2011submodular}, video summarisation \cite{gygli2015submodular}, and sensor placement \cite{krause2008nearoptimal}. Facility-location coverage terms in particular reward a subset that represents all items. We apply this machinery to question-conditioned frame selection for an MLLM reader.
+
+\paragraph{Benchmarks.}
+NExT-QA \cite{xiao2021nextqa} is a multiple-choice VideoQA benchmark focused on causal and temporal questions, and NExT-GQA \cite{xiao2024nextgqa} adds temporal grounding. EgoSchema \cite{mangalam2023egoschema} and LongVideoBench \cite{wu2024longvideobench} target much longer videos, where frame selection should matter more; we discuss them as future work.
+
+\section{Problem Statement}
+
+Let a video be represented by $N$ candidate frames sampled at 1\,fps, with timestamps $t_1,\dots,t_N$ and L2-normalised encoder features $f_i\in\mathbb{R}^D$. Let $q$ be a question with $M$ answer options and let $g_q$ be the encoder's text embedding of the question. A frozen reader $\mathcal{R}$ maps a question, its options and a set of frames to a distribution over the options. A \emph{selector} chooses a subset $S\subseteq\{1,\dots,N\}$ with $|S|=K$, and the reader predicts $\hat a=\argmax_m \mathcal{R}(q,\{x_i\}_{i\in S})_m$.
+
+The goal is to choose $S$ so that accuracy is maximised at a given cost, where cost is the reader's prefill GFLOPs and wall-clock latency, which grow with $K$. We require the selector to be (a) \emph{training-free} or cheap, (b) \emph{much cheaper than the reader} (milliseconds), (c) \emph{reader-agnostic}, so the reader stays frozen, and (d) able to \emph{adapt $K$} per question. We evaluate at a fixed mean cost, so that a selector cannot win merely by reading more frames.
+
+\section{Proposed Method}
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[
+      node distance=5mm and 7mm,
+      box/.style={draw=black!70, rounded corners=2pt, align=center, minimum height=9mm, inner sep=3pt, font=\footnotesize, text width=2.35cm, fill=black!3},
+      key/.style={box, draw=blue!60!black, fill=blue!8, text width=2.7cm},
+      arr/.style={-{Stealth[length=1.6mm]}, thick, black!70}]
+    \node[box] (v) {Video + question};
+    \node[box, right=of v] (d) {1\,fps decoding\\$N$ candidate frames};
+    \node[box, right=of d] (c) {CLIP features\\(cached on disk)};
+    \node[key, below=of c] (s) {Submodular greedy\\relevance + visual\\+ temporal coverage};
+    \node[key, left=of s] (k) {Fixed $K$ or\\adaptive $K$ (gain /\\entropy rule)};
+    \node[box, left=of k] (r) {Frozen Qwen2.5-VL-3B\\$K$ frames, question,\\options};
+    \node[box, below=of r] (a) {Option-letter logits\\$\to$ predicted answer};
+    \draw[arr] (v)--(d); \draw[arr] (d)--(c); \draw[arr] (c)--(s); \draw[arr] (s)--(k); \draw[arr] (k)--(r); \draw[arr] (r)--(a);
+  \end{tikzpicture}
+  \caption{Pipeline. Only the blue selector stages are ours; the reader is frozen, so any accuracy change comes from which frames it sees.}
+  \label{fig:pipeline}
+\end{figure}
+
+\subsection{Submodular objective}
+For a question $q$, let $r_i\in[0,1]$ be the min--max normalised cosine relevance $f_i^\top g_q$ (raised to a power $\gamma=1$ in all our runs). The selection objective is
+\begin{equation}
+F(S)\;=\;\underbrace{\frac{w_{\text{rel}}}{k_{\text{ref}}}\sum_{i\in S} r_i}_{\text{relevance}}
+\;+\;\underbrace{w_{\text{div}}\sum_{j=1}^{N} \omega_j \max_{i\in S} s(i,j)}_{\text{visual coverage}}
+\;+\;\underbrace{\frac{w_{\text{time}}}{N}\sum_{j=1}^{N}\max_{i\in S}\kappa(i,j)}_{\text{temporal coverage}},
+\label{eq:obj}
+\end{equation}
+with visual similarity $s(i,j)=\exp\!\big((f_i^\top f_j-1)/\tau_s\big)$, temporal kernel $\kappa(i,j)=\exp\!\big(-|t_i-t_j|/(\tau_t\,\Delta)\big)$ where $\Delta$ is the video span, and coverage weights $\omega_j\propto c+(1-c)\,r_j$ normalised to sum to one. The floor $c=0.1$ keeps some coverage everywhere, while the weights spend most coverage where the question points. Each term is non-negative, monotone and submodular (a modular term plus two facility-location terms), and non-negative combinations preserve this, so greedy maximisation under $|S|\le K$ has the $(1-1/e)$ guarantee. The unit tests in the code base verify this against brute-force search on small instances.
+
+\subsection{Greedy selection and nestedness}
+We run vectorised greedy maximisation: at each step, pick the frame with the largest marginal gain $\Delta_F(i\mid S)$. A step costs $O(N^2)$ and a full run $O(KN^2)$, which takes roughly 1\,ms per question for our $N\approx 44$ (about 2\,ms for the adaptive variants). The relevance term is divided by the constant $k_{\text{ref}}=8$ rather than by $K$, so the first $K$ greedy picks for a budget $K_{\max}$ are exactly the greedy solution for $K$: the solution is \emph{nested}. Marginal gains $g_1\ge g_2\ge\cdots$ are non-increasing by submodularity.
+
+\subsection{Adaptive budget}
+Because the gain curve is non-increasing, it signals when extra frames stop paying off. We use two label-free rules.
+\begin{itemize}
+  \item \textbf{Gain rule.} Stop before the first step $k$ with $g_k < \tau\, g_1$.
+  \item \textbf{Entropy rule.} $K=\mathrm{round}\big(\kappa\,\exp H(\mathrm{softmax}(r/0.1))\big)$, a multiple of the ``effective number'' of relevant frames.
+\end{itemize}
+Both are clipped to $[K_{\min},K_{\max}]=[1,16]$. The single scalar ($\tau$ or $\kappa$) is calibrated by bisection on question text and features only, with no answers, so that the \emph{mean} $K$ over the test set equals the target budget. This is label-free but \emph{transductive} calibration: it uses the feature distribution of the test questions, not of the dev split. Adaptive and fixed-$K$ results are therefore compared at equal average cost.
+
+\paragraph{Distilled selector (implemented, not evaluated).} The code also contains a sub-million-parameter transformer that imitates the oracle's frame choices from frozen CLIP features; we did not train or evaluate it in the reported Colab run.
+
+\section{Experiments and Results}
+
+\subsection{Setup}
+\paragraph{Data.}
+We use a slice of NExT-QA \cite{xiao2021nextqa} (five-option multiple choice, chance $=20\%$) obtained from the NExT-GQA video mirror: 100 videos and 581 questions. The split is made \emph{by video}: 145 questions for dev and 436 for test, so tuning cannot leak into test. The test set has 194 CW (causal why), 63 CH (causal how), 114 TN (temporal next), 59 TC (temporal current) and 6 TP (temporal previous) questions. Videos are short: $N$ averages 44 candidate frames at 1\,fps (median 41, range 12--100).
+
+\paragraph{Reader and encoder.}
+The reader is a frozen Qwen2.5-VL-3B-Instruct (3.09B LLM parameters, 0.67B vision tower). Frames are resized to at most 336 px on the long side and capped at $224^2$ pixels, giving 54--60 (mean 57) visual tokens per frame; every method uses the same setting. The answer is read from the next-token logits over the option letters in a single forward pass (no generation), so latency is a clean prefill measurement. Relevance and diversity use CLIP ViT-B/16 \cite{radford2021clip} features.
+
+\paragraph{Baselines.}
+\emph{Uniform} (evenly spaced), \emph{random}, \emph{top-$K$} relevance, and \emph{MMR} ($\lambda=0.7$). The oracle is the best of 8 candidate subsets scored with ground-truth access; candidates include the baselines, our selector under several weightings, shifted uniform grids and random draws from a high-relevance pool. The \emph{oracle-random} control uses the best of 8 random subsets.
+
+\paragraph{Hyper-parameters.}
+$w_{\text{rel}}=1$, $w_{\text{time}}=0.5$, $\tau_s=0.1$, $\tau_t=0.1$, $c=0.1$, $k_{\text{ref}}=8$. The diversity weight $w_{\text{div}}$ and $w_{\text{time}}$ were swept on the first 60 dev questions at $K{=}4$ ($w_{\text{div}}\in\{0,0.5,1,2\}$, $w_{\text{time}}\in\{0,0.5,1\}$), which selected $w_{\text{div}}=2$. The dev accuracies were only 0.60--0.65 on 60 questions (a standard error of about 6 points), so this choice is weakly determined.
+
+\paragraph{Metrics and statistics.}
+Accuracy on the 436 test questions with 95\% bootstrap confidence intervals (1000 resamples over questions); paired bootstrap (2000 resamples) for differences; analytic reader GFLOPs ($2\times$ parameters $\times$ tokens, ignoring quadratic attention) next to measured latency; encoder GFLOPs reported separately. All runs used one Colab T4 GPU. Paired $p$-values and the comparisons beyond ours-vs-uniform were computed post hoc from the per-question outputs, are exact McNemar tests (bootstrap intervals for these use 5000 resamples), and are \emph{not} corrected for multiple comparisons.
+
+\subsection{Main results}
+
+\begin{table}[H]
+  \caption{Test accuracy (436 questions) versus number of frames $K$. Adaptive rows use $K$ as the target \emph{mean} budget. Bootstrap 95\% CI half-width is about $\pm4.4$ points everywhere. Oracle values are at $K=4$ only.}
+  \label{tab:main}
+  \centering
+  \begin{tabular}{lcccc}
+    \toprule
+    Selector & $K{=}1$ & $K{=}2$ & $K{=}4$ & $K{=}8$ \\
+    \midrule
+    Uniform                  & 63.5 & 67.7 & 68.8 & 68.8 \\
+    Random                   & 60.8 & 64.0 & 67.0 & 69.7 \\
+    Top-$K$ relevance        & 62.4 & 64.9 & 67.7 & \textbf{71.3} \\
+    MMR                      & 62.4 & 64.7 & 67.2 & 69.7 \\
+    \ours{} (fixed $K$)      & \textbf{64.9} & \textbf{69.0} & \textbf{70.4} & 68.8 \\
+    \ours{}, adaptive (gain)    & --- & --- & 69.5 & 69.7 \\
+    \ours{}, adaptive (entropy) & --- & --- & 68.1 & 69.7 \\
+    \midrule
+    Oracle (best of 8)       & --- & --- & 82.1 & --- \\
+    Oracle-random (8 random) & --- & --- & 83.9 & --- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:main} and Figure~\ref{fig:acc} (appendix) summarise accuracy. \ours{} is nominally best at $K\in\{1,2,4\}$, but its margins over uniform sampling are $+1.4$, $+1.4$, $+1.6$ and $0.0$ points at $K=1,2,4,8$, and the paired intervals all contain zero (for example $[-1.6,+4.6]$ at $K{=}4$; 26 questions solved only by \ours{} versus 19 only by uniform; $p=0.37$). At $K{=}8$, top-$K$ is nominally best (71.3\%) and our method ties uniform; no difference at $K{=}8$ is significant. The honest reading is that on this benchmark no selector is demonstrably better than uniform sampling, although \ours{} is consistently at or above it for small $K$. Against weaker baselines the gains are clearer: at $K{=}2$ \ours{} beats random by $+5.0$ points ($p=0.014$), and at $K{=}4$ it beats MMR by $+3.2$ ($p=0.049$) and random by $+3.4$ ($p=0.063$), unadjusted for multiple tests.
+
+\paragraph{Cost.}
+Table~\ref{tab:cost} and Figure~\ref{fig:pareto} give the cost at $K{=}4$. At a fixed frame budget $K$, all selectors incur the same reader prefill cost because they provide the same number of visual tokens, and the fixed-$K$ selectors have essentially identical latency (0.296--0.297\,s). \ours{}'s greedy selection stage adds about 0.6\,ms, negligible against 0.3\,s of reader latency; this figure covers the selection stage only and \emph{excludes} CLIP feature extraction. The adaptive variants are about 20\,ms slower at the same mean $K$ and FLOPs (0.317 versus 0.297\,s; selection accounts for only about 2\,ms), consistent with latency growing faster than linearly in $K$ (0.043, 0.058 and 0.064\,s per added frame for uniform sampling from $K{=}1$ to 2, 4 and 8). Relevance-based selectors (top-$K$, MMR, \ours{}) need CLIP features of all $N$ candidate frames, about 1{,}549 GFLOPs per question on average, roughly half the reader cost at $K{=}4$; uniform and random sampling need no encoder. Features are cached and can be shared by all questions asked about the same video, so this cost is amortised in practice, but we charge it in full in the ``total'' column. Comparing \ours{} at $K{=}4$ (70.4\%) with uniform at $K{=}8$ (68.8\%; the difference of $+1.6$ points is not significant, $p=0.37$): reader GFLOPs fall by 46\% (3{,}311 versus 6{,}136), but once \ours{} is charged for the encoder (4{,}860 total) while uniform is not, the saving is only about 21\%. Plain uniform sampling at $K{=}4$ is the cheapest option overall (3{,}310 GFLOPs) with an accuracy not significantly different from \ours{}.
+
+\begin{table}[H]
+  \caption{Cost at $K{=}4$ (means over 436 questions). Encoder GFLOPs are charged only to selectors that use CLIP features, computed over all candidate frames. Latency is reader prefill plus the selection stage and excludes CLIP feature extraction. GF = GFLOPs; each column is rounded separately, so Reader + Encoder may differ from Total by 1.}
+  \label{tab:cost}
+  \centering\small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lcrrrcc}
+    \toprule
+    Selector & Acc.\ (\%) [95\% CI] & Reader GF & Encoder GF & Total GF & Lat.\ (s) & Sel.\ (ms) \\
+    \midrule
+    Uniform     & 68.8 [64.4, 73.2] & 3310 & 0    & 3310 & 0.296 & 0.04 \\
+    Random      & 67.0 [62.6, 71.6] & 3310 & 0    & 3310 & 0.296 & 0.08 \\
+    Top-$K$     & 67.7 [63.5, 71.6] & 3311 & 1549 & 4859 & 0.296 & 0.07 \\
+    MMR         & 67.2 [62.8, 71.6] & 3311 & 1549 & 4859 & 0.296 & 0.21 \\
+    \ours{}     & 70.4 [66.1, 74.8] & 3311 & 1549 & 4860 & 0.297 & 0.62 \\
+    \ours{} adaptive & 69.5 [65.4, 73.6] & 3306 & 1549 & 4855 & 0.317 & 2.23 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{figures/pareto.pdf}
+  \caption{Accuracy versus computational cost at different frame budgets ($K\in\{1,2,4,8\}$; adaptive selectors at target mean $K\in\{4,8\}$; oracle points at $K{=}4$). Left: reader GFLOPs per question, excluding frame-selection encoder computation. Right: total GFLOPs per question, adding the CLIP encoder cost for the relevance-based selectors (top-$K$, MMR, \ours{}) and for the oracle, whose candidate pool is built from the same features; uniform, random and oracle-random need no CLIP features and so are not charged for them. Note that oracle-random is therefore both cheaper and more accurate than the informed oracle, which is the cost-side view of the headroom argument in Section~\ref{sec:headroom}. Error bars represent 95\% bootstrap confidence intervals.}
+  \label{fig:pareto}
+\end{figure}
+
+\subsection{Ablations}
+
+\begin{table}[H]
+  \caption{Ablation at $K{=}4$. $\Delta$ is the accuracy of the full method minus the variant, in points, with a paired 95\% bootstrap interval and an exact McNemar $p$-value (uncorrected; 8 comparisons). $\Delta$ is computed from unrounded accuracies, so it can differ by 0.1 from the difference of the rounded values. The uniform row is the interval produced by \texttt{08\_analyze.py} (2000 resamples); the other intervals were computed post hoc (5000 resamples) and may shift by about 0.2 points under resampling.}
+  \label{tab:abl}
+  \centering
+  \begin{tabular}{lcccc}
+    \toprule
+    Variant & Acc.\ (\%) & $\Delta$ (points) & 95\% CI & $p$ \\
+    \midrule
+    Full \ours{}                     & 70.4 & --- & --- & --- \\
+    $-$ visual coverage ($w_{\text{div}}=0$) & 66.5 & +3.9 & [+1.4, +6.4] & 0.006 \\
+    $-$ relevance weighting of coverage       & 68.3 & +2.1 & [+0.2, +4.1] & 0.078 \\
+    $-$ temporal coverage ($w_{\text{time}}=0$) & 69.7 & +0.7 & [$-$1.4, +2.8] & 0.66 \\
+    $-$ relevance (question-agnostic coverage) & 69.7 & +0.7 & [$-$2.3, +3.7] & 0.77 \\
+    \midrule
+    Top-$K$ relevance                 & 67.7 & +2.8 & [$-$0.2, +5.7] & 0.081 \\
+    MMR                               & 67.2 & +3.2 & [+0.5, +6.2] & 0.049 \\
+    Uniform                           & 68.8 & +1.6 & [$-$1.6, +4.6] & 0.37 \\
+    Random                            & 67.0 & +3.4 & [+0.2, +6.9] & 0.063 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:abl} shows that removing the visual-coverage term is the only change with a clearly detectable effect ($-3.9$ points, $p=0.006$, which only just survives a Bonferroni threshold of $0.05/8$). Removing the question-aware weighting of coverage costs 2.1 points (borderline). Removing the temporal term or the relevance term altogether changes accuracy by 0.7 points, within noise. In other words, a question-\emph{agnostic} coverage selector ($w_{\text{rel}}=0$, $c=1$) is statistically indistinguishable from the full method. With the tuned $w_{\text{div}}=2$ the relevance term, which is bounded by $1/k_{\text{ref}}$ per frame, is small relative to the coverage term, so the method behaves mostly like a diversity-driven sampler with a mild question tilt. We therefore cannot claim, from these data, that question conditioning is what helps; the evidence supports ``diverse, well-spread frames beat redundant ones'', which is also why top-$K$ and MMR (relevance-led) trail it at small $K$.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.8\linewidth]{figures/ablation.pdf}
+  \caption{Paired accuracy differences at $K{=}4$ (full method minus each ablated variant or baseline), with paired 95\% bootstrap intervals. Positive values indicate higher accuracy for the full \ours{} method; the vertical line marks zero difference. Blue circles: components removed from \ours{}; grey squares: baselines. Only the visual-coverage ablation is clearly separated from zero.}
+  \label{fig:abl}
+\end{figure}
+
+\paragraph{Per question type.}
+At $K{=}4$ (Table~\ref{tab:cat}, appendix), \ours{} is best among the non-oracle methods on CH and CW (73.0 and 73.7\%), ties top-$K$ on TC (71.2\% versus 61.0\% for uniform), and is marginally below uniform and top-$K$ on TN (63.2\%). The TP bucket has only 6 questions and should be ignored. Cells have 59--194 questions, so differences of a few points are noise.
+
+
+
+\subsection{How much headroom is there?}
+\label{sec:headroom}
+The oracle reaches 82.1\% at $K{=}4$, 13.3 points above uniform (CI $[+10.1,+16.5]$), which looks like a large opportunity for frame selection. The control tells a different story: the best of 8 \emph{random} subsets scores 83.9\%, 1.8 points \emph{above} the informed oracle ($p=0.19$) and 15.1 points above uniform. Because the oracle picks, per question, the subset on which the reader's own (noisy) outputs favour the correct answer, it largely exploits reader variance rather than frame informativeness. The achievable headroom for a label-free selector is therefore much smaller than the oracle suggests. Note also that the oracle is only a lower bound on the true best subset (8 candidates, not exhaustive search), and that its candidate pool includes our selector at both the default and the tuned weighting ($w_{\text{div}}=2$), so the oracle upper-bounds \ours{} by construction (indeed \ours{} is never right where the oracle is wrong).
+
+\subsection{When does frame selection matter?}
+Uniform sampling achieves 63.5\%, 67.7\%, 68.8\% and 68.8\% accuracy at $K=1,2,4,8$ respectively (chance is 20\%), so increasing the frame budget beyond four frames gives little additional benefit on this benchmark. A single frame already yields 63.5\%, which indicates strong language priors and visually redundant short clips. The short average video duration (about 44\,s) and the relatively dense temporal coverage at $K{=}4$ may partly explain this saturation. This is the regime in which selection has the \emph{least} to offer, and it is consistent with the small differences between selectors relative to sampling noise.
+
+\subsection{Adaptive budget}
+At a target mean $K{=}4$ the gain rule ($\tau=0.188$) assigns $K$ between 1 and 16 (76 questions get $K{=}1$ and 74 get $K{=}4$; mean exactly 4.0), and reaches 69.5\% against 70.4\% for fixed $K{=}4$ ($-0.9$, CI $[-3.0,+1.2]$). At target $K{=}8$ ($\tau=0.136$) it reaches 69.7\% versus 68.8\% ($+0.9$, CI $[-1.6,+3.4]$). The entropy rule is similar (68.1\% and 69.7\%). The budget does adapt to the question (Figure~\ref{fig:hist}, appendix; it ranges from 1 to 16 with a median of 4 and 7 for the gain rule at targets 4 and 8), but the adapted budgets do not correlate with a clear accuracy benefit here: the adaptive variants are statistically indistinguishable from fixed $K$ at the same mean cost.
+
+\subsection{Needle-in-a-video probe}
+To test the mechanism when ground truth is unambiguous, we splice a synthetic cue (a coloured shape with a 3-digit number) into one random frame of a randomly chosen real video in each of 40 trials (videos have 42--90 candidate frames, mean 59; the same video can be drawn more than once). The question describes the shape and colour and asks for the number; the reader must read it from the frame, if selected. Figure~\ref{fig:needle} (numbers in Table~\ref{tab:needle}, appendix) shows that uniform and random sampling almost never include the needle (hit rate 2.5--10\%), and their accuracy of 28--38\% reflects guessing (chance is 20\%). \ours{} finds the needle in 85\% of trials at $K{=}2$ and 100\% at $K\ge4$, with matching reader accuracy of 92.5--100\%. Two caveats apply. First, top-$K$ relevance finds the needle at every $K$, including $K{=}1$ where \ours{} has a 0\% hit rate; we attribute this to the first greedy pick being dominated by the coverage term (with $w_{\text{div}}=2$), but did not test this explanation. Second, a single salient synthetic cue is the best case for relevance ranking and says little about realistic scenes with several relevant moments. The probe validates that the relevance signal is present and exploitable; it does not show \ours{} dominating top-$K$. Figure~\ref{fig:demo} (appendix) visualises which frames each selector picks for one question.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1\linewidth]{figures/needle_user.png}
+  \caption{Needle probe (40 trials). Left: fraction of trials in which the needle frame is among the $K$ selected. Right: reader accuracy on the number written in the needle (chance 20\%). \ours{} misses the needle frame at $K{=}1$ but achieves an 85\% hit rate at $K{=}2$ and 100\% at $K\ge4$. Top-$K$ relevance identifies the needle at every budget.}
+  \label{fig:needle}
+\end{figure}
+
+\subsection{Limitations}
+\begin{itemize}
+  \item \textbf{Scale and power.} One dataset slice, 436 test questions, one reader, one run; a 95\% CI half-width of about 4.4 points means effects below roughly 3--4 points cannot be established. The dev sweep used only 60 questions.
+  \item \textbf{Short videos and oracle.} Average $N=44$ frames; the long-video regime (EgoSchema, LongVideoBench) was not evaluated. The oracle is best of 8 candidates, not exhaustive, and is contaminated by selection on reader noise.
+  \item \textbf{Cost accounting.} GFLOPs are analytic estimates (attention's quadratic term is ignored); the encoder cost is charged in full to the selectors that use CLIP features and not amortised across questions about the same video.
+  \item \textbf{Adaptive calibration and statistics.} The adaptive threshold is calibrated on the test questions' features (label-free but transductive; not calibrated on dev). Post-hoc $p$-values are unadjusted; only the diversity ablation is robust.
+  \item \textbf{Not evaluated.} The distilled selector and the option-aware relevance variants were implemented but not evaluated. All reported experiments use the reduced-resolution Colab profile, with about 57 visual tokens per frame and $K\le8$; performance under the default higher-resolution profile (and $K$ up to 32) remains untested.
+\end{itemize}
+
+\section{Conclusions}
+
+We presented a training-free submodular frame selector for a frozen video-language reader, with a $(1-1/e)$ guarantee, a nested greedy solution and a label-free adaptive budget, and evaluated it with a protocol designed to avoid over-claiming. On 436 NExT-QA questions the selector is nominally the best method at $K\le4$ (70.4\% at $K{=}4$) and is cheap (0.6\,ms), but its margin over uniform sampling is not statistically significant, and the adaptive budget gives no measurable additional gain. Ablations point to visual coverage, not question relevance, as the component that matters, and an oracle control shows that most of the apparent headroom is reader noise. The needle probe shows that the selection mechanism itself works when the evidence is a single frame, and also that coverage-heavy weighting can miss it at $K{=}1$.
+
+These results suggest that frame selection pays off when videos are long and evidence is sparse, which this benchmark slice is not. Natural next steps are EgoSchema and LongVideoBench, evaluation of the distilled selector, multiple seeds, and a stronger oracle that does not select on the reader's noise.
+
+\bibliographystyle{plainnat}
+{\small
+\begin{thebibliography}{99}
+
+\bibitem{bai2025qwen25vl}
+S.~Bai et~al.
+\newblock Qwen2.5-VL technical report.
+\newblock \emph{arXiv preprint arXiv:2502.13923}, 2025.
+
+\bibitem{radford2021clip}
+A.~Radford, J.~W. Kim, C.~Hallacy, et~al.
+\newblock Learning transferable visual models from natural language supervision.
+\newblock In \emph{ICML}, 2021.
+
+\bibitem{xiao2021nextqa}
+J.~Xiao, X.~Shang, A.~Yao, and T.-S. Chua.
+\newblock {NExT-QA}: Next phase of question-answering to explaining temporal actions.
+\newblock In \emph{CVPR}, 2021.
+
+\bibitem{xiao2024nextgqa}
+J.~Xiao, A.~Yao, Y.~Li, and T.-S. Chua.
+\newblock Can {I} trust your answer? Visually grounded video question answering.
+\newblock In \emph{CVPR}, 2024.
+
+\bibitem{nemhauser1978analysis}
+G.~L. Nemhauser, L.~A. Wolsey, and M.~L. Fisher.
+\newblock An analysis of approximations for maximizing submodular set functions---{I}.
+\newblock \emph{Mathematical Programming}, 14(1):265--294, 1978.
+
+\bibitem{carbonell1998mmr}
+J.~Carbonell and J.~Goldstein.
+\newblock The use of {MMR}, diversity-based reranking for reordering documents and producing summaries.
+\newblock In \emph{SIGIR}, 1998.
+
+\bibitem{kulesza2012dpp}
+A.~Kulesza and B.~Taskar.
+\newblock Determinantal point processes for machine learning.
+\newblock \emph{Foundations and Trends in Machine Learning}, 5(2--3):123--286, 2012.
+
+\bibitem{lin2011submodular}
+H.~Lin and J.~Bilmes.
+\newblock A class of submodular functions for document summarization.
+\newblock In \emph{ACL}, 2011.
+
+\bibitem{gygli2015submodular}
+M.~Gygli, H.~Grabner, and L.~Van~Gool.
+\newblock Video summarization by learning submodular mixtures of objectives.
+\newblock In \emph{CVPR}, 2015.
+
+\bibitem{krause2008nearoptimal}
+A.~Krause, A.~Singh, and C.~Guestrin.
+\newblock Near-optimal sensor placements in {Gaussian} processes: Theory, efficient algorithms and empirical studies.
+\newblock \emph{Journal of Machine Learning Research}, 9:235--284, 2008.
+
+\bibitem{yu2023sevila}
+S.~Yu, J.~Cho, P.~Yadav, and M.~Bansal.
+\newblock Self-chained image-language model for video localization and question answering.
+\newblock In \emph{NeurIPS}, 2023.
+
+\bibitem{yu2024framevoyager}
+S.~Yu et~al.
+\newblock Frame-{Voyager}: Learning to query frames for video large language models.
+\newblock In \emph{ICLR}, 2025.
+
+\bibitem{tang2025aks}
+X.~Tang et~al.
+\newblock Adaptive keyframe sampling for long video understanding.
+\newblock In \emph{CVPR}, 2025.
+
+\bibitem{zhang2025qframe}
+S.~Zhang et~al.
+\newblock Q-Frame: Query-aware frame selection and multi-resolution adaptation for video-{LLMs}.
+\newblock In \emph{ICCV}, 2025.
+
+\bibitem{mangalam2023egoschema}
+K.~Mangalam, R.~Akshulakov, and J.~Malik.
+\newblock {EgoSchema}: A diagnostic benchmark for very long-form video language understanding.
+\newblock In \emph{NeurIPS Datasets and Benchmarks}, 2023.
+
+\bibitem{wu2024longvideobench}
+H.~Wu, D.~Li, B.~Chen, and J.~Li.
+\newblock {LongVideoBench}: A benchmark for long-context interleaved video-language understanding.
+\newblock In \emph{NeurIPS Datasets and Benchmarks}, 2024.
+
+\end{thebibliography}
+}
+
+\appendix
+\section{Reproducibility}
+All reported results were produced in Colab with the reduced-resolution \texttt{fast} profile, using the weights $w_{\text{div}}=2.0$, $w_{\text{time}}=0.5$ selected by the dev sweep; these are the defaults in \texttt{configs/fast.yaml}, which also sets the oracle to best-of-8. The commands are in the Colab notebook. Code, configuration and notebook are in the project archive; the 41 unit tests (including the brute-force check of the greedy guarantee, and regression tests that the feature and reader caches are keyed by the candidate-frame grid) pass without a GPU. Reader outputs are cached by (question, frame set), so every table can be regenerated by \texttt{scripts/\allowbreak 08\_analyze.py} and Figure~\ref{fig:pareto} by \texttt{scripts/\allowbreak 10\_figure2.py}.
+
+\section{Implementation details}
+\begin{itemize}
+  \item \textbf{Decoding.} 1\,fps candidate frames (capped at 900), mid-interval timestamps; each video decoded once and cached as JPEGs.
+  \item \textbf{Reader prompt.} Each frame is preceded by ``Frame at $t$s:''; the question and lettered options follow, with the instruction to answer with the option letter.
+  \item \textbf{Adaptive calibration.} Gain rule $\tau=0.188$ (target 4) and $0.136$ (target 8); entropy rule $\kappa=0.387$ and $0.851$.
+  \item \textbf{Compute.} One Colab T4. Oracle runs took about 10 minutes each at $K{=}4$; the baseline selectors a few minutes per $(\text{selector},K)$.
+  \item \textbf{FLOPs.} $2(P_{\text{LLM}}\,n_{\text{tok}}+P_{\text{ViT}}\,4\,n_{\text{img}})$ with $n_{\text{img}}$ merged image tokens; encoder cost 35.2 GFLOPs per frame. The code can optionally add the quadratic attention term (\texttt{reader.count\_attention\_flops}); it is off by default, which is the estimate reported here.
+\end{itemize}
+
+\section{Additional results}
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=1\linewidth]{figures/demo_crop.png}
+  \caption{Which frames are chosen and why (a ``Why did the person touch the train?'' question, $K{=}4$). Top: question--frame relevance over time with the frames chosen by uniform (grey), top-$K$ (orange) and \ours{} (blue); top-$K$ concentrates on one late moment, \ours{} spreads picks over distinct high-relevance segments. Bottom: the four selected frames with each pick's marginal gain split into relevance, coverage and time.}
+  \label{fig:demo}
+\end{figure}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=1\linewidth]{figures/acc_vs_K.png}
+  \caption{Test accuracy versus the number of selected frames $K$ for different frame-selection strategies on 436 NExT-QA questions. Error bars indicate 95\% bootstrap confidence intervals. Adaptive selectors are evaluated at target mean budgets of $K=4$ and $K=8$. The oracle and oracle-random results are shown at $K=4$ only. The shaded band between uniform and oracle-random is the part of the apparent headroom that the random control already reaches, i.e.\ selection on reader noise; only the band above it would be genuine headroom.}
+  \label{fig:acc}
+\end{figure}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.95\linewidth]{figures/adaptive.pdf}
+  \caption{Per-question budget chosen by the adaptive selectors (test set, 436 questions) for each rule and target mean $K$, with mean, median, minimum and maximum. The budget varies widely (1 to 16) while the mean matches the target.}
+  \label{fig:hist}
+\end{figure}
+
+\begin{table}[h]
+  \caption{Needle probe, 40 trials: needle-frame hit rate and reader accuracy (\%) by $K$.}
+  \label{tab:needle}
+  \centering
+  \begin{tabular}{lcccccccc}
+    \toprule
+     & \multicolumn{4}{c}{Hit rate} & \multicolumn{4}{c}{Reader accuracy} \\
+    \cmidrule(r){2-5}\cmidrule(l){6-9}
+    Selector & 1 & 2 & 4 & 8 & 1 & 2 & 4 & 8 \\
+    \midrule
+    Uniform & 5.0 & 7.5 & 10.0 & 10.0 & 27.5 & 37.5 & 35.0 & 35.0 \\
+    Random  & 2.5 & 5.0 & 5.0 & 7.5 & 30.0 & 30.0 & 37.5 & 37.5 \\
+    Top-$K$ & 100 & 100 & 100 & 100 & 100 & 100 & 100 & 100 \\
+    \ours{} & 0.0 & 85.0 & 100 & 100 & 27.5 & 92.5 & 100 & 100 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[h]
+  \caption{Accuracy (\%) at $K{=}4$ by question type (test counts in parentheses).}
+  \label{tab:cat}
+  \centering
+  \begin{tabular}{lcccccc}
+    \toprule
+    Selector & CH (63) & CW (194) & TC (59) & TN (114) & TP (6) & All (436) \\
+    \midrule
+    Uniform & 69.8 & 73.2 & 61.0 & 64.0 & 83.3 & 68.8 \\
+    Top-$K$ & 66.7 & 68.6 & 71.2 & 64.9 & 66.7 & 67.7 \\
+    \ours{} & 73.0 & 73.7 & 71.2 & 63.2 & 66.7 & 70.4 \\
+    Oracle  & 79.4 & 84.5 & 78.0 & 81.6 & 83.3 & 82.1 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\end{document}
